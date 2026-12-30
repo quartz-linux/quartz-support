@@ -1,0 +1,6 @@
+[Unit]
+Description=Let unused USB controllers power down
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/quartz-usb-power

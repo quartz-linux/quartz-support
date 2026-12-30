@@ -1,0 +1,52 @@
+#!/bin/sh
+# session helper for quartz-vi-feedback. when the system service reports
+# that a playback stream has no sense data, power-cycle the speaker path.
+#
+# on this laptop the left amp bus sometimes comes up with its sense port
+# giving nothing (parity errors in the kernel log). it stays that way until
+# the amps and the soundwire bus have powered down and come back, and
+# restarting the capture doesn't help. pipewire ignores a sink suspend while
+# a stream is playing, so the way to force the power-down is to switch the
+# card profile off for longer than the bus autosuspend (3 s) and back, which
+# is what x1e-speakers does. that needs the user's pipewire, so it lives
+# here in the session and not in the root service.
+#
+# costs about 5 s of silence each time, so it gives up after a few tries per
+# stream and leaves the service's fault state (and safe gain) in place.
+set -u
+
+state=/run/quartz-vi-feedback/state
+card_id=X1E80100GoogleQ
+off_time=5
+max_tries=3
+
+get() { sed -n "s/^$1=//p" "$state" 2>/dev/null; }
+
+pw_card() {
+	pactl list cards | awk -v id="$card_id" '
+		/^[[:space:]]*Name: / { name = $2 }
+		/alsa.id = / && index($0, id) { print name; exit }'
+}
+
+tries=0
+last_since=
+while sleep 1; do
+	[ "$(get state)" = fault ] || { tries=0; continue; }
+	# a new fault episode (the service stamps when the state last changed)
+	since=$(get since)
+	[ "$since" = "$last_since" ] || { last_since=$since; }
+	[ "$tries" -lt "$max_tries" ] || continue
+	card=$(pw_card)
+	prof=$(pactl list cards | awk -v c="$card" '
+		$1 == "Name:" { cur = $2 }
+		cur == c && /Active Profile:/ { sub(/^[[:space:]]*Active Profile: /, ""); print; exit }')
+	[ -n "$card" ] && [ -n "$prof" ] && [ "$prof" != off ] || continue
+	tries=$((tries + 1))
+	echo "no speaker sense data: card profile off for ${off_time} s to power-cycle the amps (try $tries of $max_tries)"
+	pactl set-card-profile "$card" off
+	sleep "$off_time"
+	pactl set-card-profile "$card" "$prof"
+	# give the stream time to come back and the service time to judge it
+	sleep 8
+	[ "$(get state)" = fault ] || echo "sense data is back"
+done

@@ -1,0 +1,30 @@
+#!/bin/sh
+# hands the dsp's speaker protection each speaker's factory-measured
+# resistance and the temperature it was measured at. the values are per
+# laptop and live in the firmware's vpd, in the format the mixer control takes
+# (ohms in q24, degrees c in q6), in the order woofer left, tweeter left,
+# woofer right, tweeter right. without them the dsp has no thermal reference.
+set -eu
+
+card=X1E80100GoogleQ
+vpd=/sys/firmware/vpd/ro
+vals=
+for i in 0 1 2 3; do
+	vals="$vals${vals:+,}$(cat "$vpd/dsm_calib_r0_$i"),$(cat "$vpd/dsm_calib_temp_$i")"
+done
+# the raw hw device, not the card's default control device: name lookups
+# through the ucm-remapped default fail. the card's uevent can also beat the
+# topology's controls by a moment, so try for a few seconds.
+idx=$(readlink "/proc/asound/$card") && idx=${idx#card}
+n=0
+until amixer -q -D "hw:$idx" cset name='Speaker Protection R0T0' "$vals" 2> /dev/null; do
+	n=$((n + 1))
+	if [ "$n" -ge 10 ]; then
+		# the v/i capture topology has no such control, its calibration is
+		# part of the topology. nothing to load then.
+		amixer -D "hw:$idx" controls | grep -q "Speaker Protection R0T0" ||
+			{ echo "no speaker calibration control on this topology, nothing to do"; exit 0; }
+		exec amixer -q -D "hw:$idx" cset name='Speaker Protection R0T0' "$vals"
+	fi
+	sleep 1
+done

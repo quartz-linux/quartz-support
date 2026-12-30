@@ -1,0 +1,57 @@
+#!/bin/sh
+# picks which of the two speaker setups is active.
+#
+#   quartz-speaker-profile          show the current one
+#   quartz-speaker-profile quiet    every amplifier limit left in place
+#   quartz-speaker-profile loud     limits lifted, see audio.md before using it
+#   quartz-speaker-profile apply    put the links for the saved choice back
+#
+# a profile is three things that only make sense together: the ucm profile,
+# the amplifier module options and the feedback service's levels. the module
+# options are read when the sound modules load, so a switch needs a reboot.
+set -eu
+
+share=/usr/share/quartz-audio
+state=/etc/quartz-speaker-profile
+ucm=/usr/share/alsa/ucm2/Qualcomm/x1e80100/Google-Quartz-HiFi.conf
+options=/etc/modprobe.d/quartz-speaker-loud.conf
+levels=/etc/quartz-vi-feedback.conf
+
+current() {
+	p=$(cat "$state" 2> /dev/null || :)
+	[ "$p" = loud ] && echo loud || echo quiet
+}
+
+apply() {
+	p=$(current)
+	mkdir -p "$(dirname "$ucm")"
+	ln -sfn "$share/$p/Google-Quartz-HiFi.conf" "$ucm"
+	if [ "$p" = loud ]; then
+		ln -sfn "$share/loud/quartz-speaker-loud.conf" "$options"
+		# a levels file someone wrote themselves is left alone
+		[ -e "$levels" ] || ln -sfn "$share/loud/quartz-vi-feedback.conf" "$levels"
+	else
+		rm -f "$options"
+		[ -L "$levels" ] && rm -f "$levels"
+	fi
+	return 0
+}
+
+case "${1:-}" in
+"")
+	current
+	;;
+apply)
+	apply
+	;;
+quiet|loud)
+	[ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
+	echo "$1" > "$state"
+	apply
+	echo "speaker profile set to $1. reboot for it to take effect."
+	;;
+*)
+	echo "usage: quartz-speaker-profile [quiet|loud|apply]" >&2
+	exit 1
+	;;
+esac

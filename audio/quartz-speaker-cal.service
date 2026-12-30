@@ -1,0 +1,9 @@
+[Unit]
+Description=Load factory speaker calibration for speaker protection
+# the vpd driver is a module that nothing else pulls in early
+Wants=modprobe@vpd_sysfs.service
+After=modprobe@vpd_sysfs.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/quartz-speaker-cal

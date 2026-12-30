@@ -1,0 +1,21 @@
+Quartz board support for the HP Googlebook 14
+Copyright (C) 2026 Charlie Hamazato (chardidathing)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes with no warranty. The full text is in the LICENSE file.
+
+Additional term under section 7(b) of the GNU General Public License version 3:
+the author attribution "Quartz Linux by Charlie Hamazato (chardidathing)"
+must be preserved in this material and in the Appropriate Legal Notices that
+works containing it display, such as an About screen, a --version output or
+the first screen of an installer. A modified version may add its own authors
+next to it, and may not remove it.
+
+Parts that are changes to someone else's work keep that work's licence, and the
+term above does not apply to them:
+- fingerprint/libfprint-*.patch: changes to libfprint, LGPL-2.1-or-later. the
+  first two patches are by their own authors, named in the patches.
+- audio/ucm2/: based on alsa-ucm-conf's X1E80100 profile, BSD-3-Clause.
+The texts are in LICENSES/.

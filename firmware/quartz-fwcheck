@@ -1,0 +1,228 @@
+#!/usr/bin/python3
+"""looks at the laptop's own firmware (coreboot and depthcharge on the spi flash
+chip), and compares it with the build google ships in its recovery image.
+
+  quartz-fwcheck status           which builds are on the chip and which slot is running
+  quartz-fwcheck fetch [dir]      download the firmware bundle from google's recovery image
+  quartz-fwcheck compare [dir]    compare both slots on the chip with the fetched bundle
+
+it only reads. nothing here writes to the chip.
+
+why it exists: units ship with an older build in slot a and get a newer one in
+slot b from an os update. unlocking the bootloader puts the laptop back on
+slot a, and the stock system doesn't run properly on that older build. the
+stock recovery image writes the newer build to both slots.
+"""
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+import zlib
+
+CHIP = "/dev/mtd0ro"
+CHIP_SIZE = 32 << 20
+LOG = "/sys/firmware/log"
+DEFAULT_DIR = "/var/cache/quartz-fwcheck"
+
+# one entry per recovery build that's been looked at. the bundle sits in the
+# ROOT-B partition of the recovery disk image, which is one deflate stream
+# inside the zip, so its place in the image is fixed for a build.
+BUILDS = [
+    {
+        "build": "17068098",
+        "url": "https://dl.google.com/device/recovery/quartz-user/17068098/recovery.zip",
+        "partition_offset": 142606336,
+        "partition_size": 33554432,
+        "file": "chromeos-firmwareupdate",
+        "sha256": "8822391024b695aa64a3d1ed939c0ab561ec9436387252a34c36bc62a5e9a742",
+        "image": "images/ap-quartz.ro-16702-30-0.rw-16702-164-0.ecrw-16700-2-129.bin",
+        "rw": "Google_Quartz.16702.164.0",
+    },
+]
+# the areas of the chip an update replaces, a slot each
+SLOTS = {"a": "RW_SECTION_A", "b": "RW_SECTION_B"}
+
+
+def die(text):
+    print("quartz-fwcheck: " + text, file=sys.stderr)
+    sys.exit(1)
+
+
+def read_chip():
+    if not os.path.exists(CHIP):
+        die("no %s. the kernel needs the flash chip's driver (quartz kernel qz17 or newer) "
+            "and the matching devicetree image in dtbo_a" % CHIP)
+    try:
+        with open(CHIP, "rb") as f:
+            data = f.read()
+    except PermissionError:
+        die("reading the chip needs root")
+    if len(data) != CHIP_SIZE:
+        die("read %d bytes from the chip, expected %d" % (len(data), CHIP_SIZE))
+    return data
+
+
+def areas(image):
+    """the flash map: name -> (offset, size). the map's signature also appears
+    in code, so take the copy whose header gives the image's own size."""
+    at = -1
+    while True:
+        at = image.find(b"__FMAP__", at + 1)
+        if at < 0:
+            die("no flash map found")
+        if struct.unpack_from("<I", image, at + 18)[0] == len(image):
+            break
+    count = struct.unpack_from("<H", image, at + 54)[0]
+    found = {}
+    for i in range(count):
+        offset, size, name = struct.unpack_from("<II32s", image, at + 56 + 42 * i)
+        found[name.split(b"\0")[0].decode("latin-1")] = (offset, size)
+    return found
+
+
+def text_area(image, layout, name):
+    offset, size = layout[name]
+    return image[offset:offset + size].split(b"\0")[0].decode("latin-1")
+
+
+def running_slot():
+    try:
+        with open(LOG, "rb") as f:
+            m = re.findall(rb"Slot ([AB]) is selected", f.read())
+    except OSError:
+        return None
+    return m[-1].decode().lower() if m else None
+
+
+def cmd_status():
+    chip = read_chip()
+    layout = areas(chip)
+    builds = {"read-only": text_area(chip, layout, "RO_FRID"),
+              "a": text_area(chip, layout, "RW_FWID_A"),
+              "b": text_area(chip, layout, "RW_FWID_B")}
+    running = running_slot()
+    print("read-only part  %s" % builds["read-only"])
+    for slot in "ab":
+        print("slot %s          %s%s" % (slot, builds[slot], "  (running)" if slot == running else ""))
+    if running is None:
+        print("running slot    not found in the firmware log")
+    newest = BUILDS[-1]["rw"]
+    if running and builds[running] != newest:
+        print()
+        print("the running slot is not on %s. the stock system is known to lock up on" % newest)
+        print("16702.30.0. booting google's recovery image updates both slots (and erases the ssd")
+        print("that's fitted, so take it out or back it up first).")
+    return 0
+
+
+def fetch_partition(entry, out):
+    """stream the zip's one member through inflate and keep the partition's
+    byte range. stops the download as soon as the range is complete."""
+    def get(first, last=""):
+        req = urllib.request.Request(entry["url"], headers={"Range": "bytes=%s-%s" % (first, last),
+                                                            "User-Agent": "quartz-fwcheck"})
+        return urllib.request.urlopen(req, timeout=60)
+    header = get(0, 29).read()
+    if header[:4] != b"PK\x03\x04" or struct.unpack_from("<H", header, 8)[0] != 8:
+        die("the recovery download isn't the zip this was written for")
+    name_len, extra_len = struct.unpack_from("<HH", header, 26)
+    stream = get(30 + name_len + extra_len)
+    inflate = zlib.decompressobj(-15)
+    start, length = entry["partition_offset"], entry["partition_size"]
+    position = kept = fetched = 0
+    with open(out, "wb") as f:
+        while kept < length:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                die("the download ended early")
+            fetched += len(chunk)
+            data = inflate.decompress(chunk)
+            lo, hi = max(start - position, 0), min(start + length - position, len(data))
+            if hi > lo:
+                f.write(data[lo:hi])
+                kept += hi - lo
+            position += len(data)
+            if sys.stderr.isatty():
+                print("\rdownloaded %d MB" % (fetched >> 20), end="", file=sys.stderr)
+    if sys.stderr.isatty():
+        print(file=sys.stderr)
+
+
+def cmd_fetch(where):
+    entry = BUILDS[-1]
+    if not shutil.which("fsck.erofs"):
+        die("fsck.erofs is needed to unpack the partition (package erofs-utils)")
+    os.makedirs(where, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=where) as tmp:
+        part = os.path.join(tmp, "root-b.img")
+        fetch_partition(entry, part)
+        unpacked = os.path.join(tmp, "root")
+        os.mkdir(unpacked)
+        r = subprocess.run(["fsck.erofs", "--extract=" + unpacked, part], capture_output=True, text=True)
+        bundle = os.path.join(unpacked, entry["file"])
+        if r.returncode != 0 or not os.path.exists(bundle):
+            die("unpacking the partition failed: " + (r.stdout + r.stderr).strip()[-300:])
+        with open(bundle, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if digest != entry["sha256"]:
+            die("the bundle's sha256 is %s, not the one recorded for build %s. not kept" % (digest, entry["build"]))
+        with zipfile.ZipFile(bundle) as z:
+            image = z.read(entry["image"])
+        if len(image) != CHIP_SIZE:
+            die("the firmware image in the bundle is %d bytes, expected %d" % (len(image), CHIP_SIZE))
+        target = os.path.join(where, "ap-%s.bin" % entry["build"])
+        with open(target + ".part", "wb") as f:
+            f.write(image)
+        os.replace(target + ".part", target)
+    print("bundle of recovery build %s verified, firmware image saved as %s" % (entry["build"], target))
+    return 0
+
+
+def cmd_compare(where):
+    entry = BUILDS[-1]
+    path = os.path.join(where, "ap-%s.bin" % entry["build"])
+    if not os.path.exists(path):
+        die("%s isn't there. run 'quartz-fwcheck fetch' first" % path)
+    with open(path, "rb") as f:
+        image = f.read()
+    chip = read_chip()
+    layout = areas(image)
+    if areas(chip) != layout:
+        die("the chip's flash map differs from the image's. they aren't the same generation of firmware")
+    same = True
+    for slot, name in SLOTS.items():
+        offset, size = layout[name]
+        match = chip[offset:offset + size] == image[offset:offset + size]
+        same = same and match
+        print("slot %s  chip has %s, %s the bundle's %s" % (
+            slot, text_area(chip, layout, "RW_FWID_" + slot.upper()),
+            "identical to" if match else "differs from", entry["rw"]))
+    for name in ("BOOTBLOCK", "COREBOOT", "RO_FRID"):
+        offset, size = layout[name]
+        if chip[offset:offset + size] != image[offset:offset + size]:
+            print("the read-only %s area differs from the bundle's. that part can't be updated" % name)
+    return 0 if same else 2
+
+
+def main():
+    args = sys.argv[1:]
+    command = args[0] if args else "status"
+    where = args[1] if len(args) > 1 else DEFAULT_DIR
+    if command == "status" and len(args) <= 1:
+        return cmd_status()
+    if command == "fetch" and len(args) <= 2:
+        return cmd_fetch(where)
+    if command == "compare" and len(args) <= 2:
+        return cmd_compare(where)
+    print(__doc__.strip(), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,77 @@
+#!/bin/bash
+# writes the boot loader (u-boot) images and the board devicetree image from
+# /usr/share/quartz-boot to the laptop's slot a boot partitions.
+#
+#   quartz-boot-update            show which partitions differ from the packaged images
+#   quartz-boot-update write      write the ones that differ, after saving what was there
+#   quartz-boot-update restore    write back the images saved by the last "write"
+#
+# nothing runs this automatically. a bad image in dtbo_a or boot_a stops the
+# laptop before the boot menu, and the way back is a usb stick from the
+# firmware's "boot from external disk", so it's a step to take on purpose.
+set -euo pipefail
+
+images=/usr/share/quartz-boot
+backup=/var/lib/quartz-boot/previous
+parts="boot init_boot vendor_boot dtbo"
+
+[ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
+
+check_fits() {
+	[ "$(stat -c %s "$1")" -le "$(blockdev --getsize64 "$2")" ] || { echo "$1 is bigger than $2" >&2; exit 1; }
+}
+
+# only the image's own length is compared and written. the firmware reads the
+# sizes from the image header, so whatever sits after it in the partition
+# doesn't matter
+differing() {
+	for p in $parts; do
+		dev=/dev/disk/by-partlabel/${p}_a
+		[ -b "$dev" ] || { echo "no partition called ${p}_a, this isn't the googlebook's disk layout" >&2; exit 1; }
+		check_fits "$1/$p.img" "$dev"
+		cmp -s -n "$(stat -c %s "$1/$p.img")" "$1/$p.img" "$dev" || echo "$p"
+	done
+}
+
+write_from() {
+	for p in $2; do
+		dev=/dev/disk/by-partlabel/${p}_a
+		check_fits "$1/$p.img" "$dev"
+		dd if="$1/$p.img" of="$dev" bs=8M status=none conv=fsync
+		cmp -n "$(stat -c %s "$1/$p.img")" "$1/$p.img" "$dev"
+		echo "${p}_a written"
+	done
+}
+
+case "${1:-status}" in
+status)
+	todo=$(differing "$images")
+	if [ -z "$todo" ]; then
+		echo "the boot partitions match the packaged images"
+	else
+		echo "differs from the packaged image:" $todo
+		echo "run 'quartz-boot-update write' to update"
+	fi
+	;;
+write)
+	todo=$(differing "$images")
+	[ -n "$todo" ] || { echo "nothing to do, the boot partitions match the packaged images"; exit 0; }
+	mkdir -p "$backup.new"
+	for p in $parts; do
+		dd if=/dev/disk/by-partlabel/${p}_a of="$backup.new/$p.img" bs=8M status=none
+	done
+	rm -rf "$backup"
+	mv "$backup.new" "$backup"
+	echo "saved the current partitions to $backup"
+	write_from "$images" "$todo"
+	echo "done. if the laptop doesn't reach the boot menu, boot a rescue usb stick and run 'quartz-boot-update restore' from the installed system, or write $backup/*.img by hand"
+	;;
+restore)
+	[ -d "$backup" ] || { echo "nothing saved in $backup" >&2; exit 1; }
+	write_from "$backup" "$(differing "$backup")"
+	;;
+*)
+	sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+	;;
+esac

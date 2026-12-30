@@ -1,0 +1,634 @@
+#!/usr/bin/python3
+# keeps the speakers' voltage/current sense reaching the dsp while the speakers
+# play, on the hp googlebook (quartz, four wsa8845).
+#
+# the dsp's speaker protection only gets the measured coil state while
+# something reads the two v/i capture pcms: hw:N,7 (WooferLeft, TweeterLeft)
+# and hw:N,8 (WooferRight, TweeterRight). this reads them whenever the speaker
+# pcm hw:N,1 is RUNNING and closes them as soon as it isn't, so nothing is held
+# open while the speakers are idle. the data is thrown away, except for a 50 ms
+# probe per pair per second that goes to /run/quartz-vi-feedback/ for
+# quartz-spkr-status and for the "no data" check here.
+#
+# two rules come from the dsp: a v/i pcm is never opened unless playback is
+# running (that can hang the dsp's graph manager until reboot), and the
+# captures are reopened for every new playback stream (the v/i graphs link to
+# the protection module of the playback graph that's open when they start).
+#
+# when a pair has no data, its capture is restarted once. if that doesn't help
+# this only says so, in the journal and in the state file. it doesn't mute and
+# it doesn't restart playback, see README.md for why.
+#
+# it also owns the amps' analogue gain (PA Volume) when the config file asks
+# for more than the safe level: the gain is only above safe_pa while both
+# pairs deliver sense data, and goes back down before anything else is done
+# about a problem. `quartz-vi-feedback --safe-gain` only puts the gain
+# back to safe_pa, the unit runs that after the service has gone for any reason.
+import array
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+CARD_ID = 'X1E80100GoogleQ'
+SPK_PCM = 1
+# name, capture pcm device, speakers in channel order
+PAIRS = (
+    ('left', 7, ('WooferLeft', 'TweeterLeft')),
+    ('right', 8, ('WooferRight', 'TweeterRight')),
+)
+# the ucm profile's speaker disable sequence clears the macro ones, so they're
+# set again for every stream
+MIXERS = (
+    'WSA WSA_AIF_VI Mixer WSA_SPKR_VI_1',
+    'WSA WSA_AIF_VI Mixer WSA_SPKR_VI_2',
+    'WSA2 WSA_AIF_VI Mixer WSA_SPKR_VI_1',
+    'WSA2 WSA_AIF_VI Mixer WSA_SPKR_VI_2',
+    'MultiMedia8 Mixer WSA_CODEC_DMA_TX_0',
+    'MultiMedia9 Mixer WSA_CODEC_DMA_TX_1',
+)
+
+PA_CONTROLS = tuple('%s PA Volume' % amp for _, _, pair in PAIRS for amp in pair)
+PA_MAX = 31
+# with the wsa884x pa_dre_gain option the amps set their own gain and PA Volume
+# does nothing, so the level has to be held back at the codec's digital volume
+DIGITAL_CONTROLS = tuple('%s WSA_RX%d Digital Volume' % (m, n) for m in ('WSA', 'WSA2') for n in (0, 1))
+DIGITAL_MAX = 124
+DEFAULTS = {'safe_pa': 6, 'protected_pa': 6, 'safe_digital': 0, 'protected_digital': 0,
+            'good_probes': 3, 'keep_level': 0}
+
+RATE = 48000
+FRAME_BYTES = 8                         # 2 channels, S32_LE
+PROBE_BYTES = RATE * FRAME_BYTES // 20  # 50 ms
+PROBE_EVERY = RATE * FRAME_BYTES        # one probe per second of stream
+NO_DATA = {0x80008000, 0}
+
+POLL = 0.2
+START_DELAY = 0.5   # playback has to be RUNNING this long before a v/i pcm is opened
+STOP_GRACE = 1.0    # how long playback may be stopped (xrun, pause) before the captures close
+STALL = 3.0         # seconds without a byte from arecord before the capture counts as stalled
+GAIN_STALL = 1.0    # the gain doesn't wait that long
+UNCONFIRMED_MAX = 2.5   # with keep_level: how long a new stream may go without a good probe from both pairs
+BAD_PROBES = 3      # no-data probes in a row before it counts. the first ones of a stream can be empty
+NAG_EVERY = 60
+
+# only the test setup changes these
+PROC = os.environ.get('QUARTZ_VI_PROC', '/proc/asound')
+RUN_DIR = os.environ.get('QUARTZ_VI_RUN', '/run/quartz-vi-feedback')
+CONF = os.environ.get('QUARTZ_VI_CONF', '/etc/quartz-vi-feedback.conf')
+# for testing the fail-safe on the laptop: while this file exists, the probes
+# of the pair it names (left or right, empty for both) are treated as no data
+SIMULATE = os.path.join(RUN_DIR, 'simulate-no-data')
+
+INFO, WARN, ERR = 6, 4, 3
+
+
+def log(level, msg):
+    # systemd reads the <N> prefix as the journal priority
+    print('<%d>%s' % (level, msg), flush=True)
+
+
+def read_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return conf
+    except OSError as e:
+        log(ERR, "can't read %s (%s), using the defaults" % (CONF, e))
+        return conf
+    for line in lines:
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        key, _, value = (x.strip() for x in line.partition('='))
+        if key == 'good_probes':
+            low, high = 1, 3600
+        elif key == 'keep_level':
+            low, high = 0, 1
+        else:
+            low, high = 0, DIGITAL_MAX if key.endswith('_digital') else PA_MAX
+        if key not in conf:
+            log(WARN, '%s: unknown key %r' % (CONF, key))
+        elif not value.isdigit() or not low <= int(value) <= high:
+            # a bad value never ends up as more gain: the default for
+            # protected_pa is "don't raise"
+            log(ERR, '%s: bad value for %s: %r, using %d' % (CONF, key, value, DEFAULTS[key]))
+        else:
+            conf[key] = int(value)
+    return conf
+
+
+def simulated_loss(name):
+    try:
+        with open(SIMULATE) as f:
+            return f.read().strip() in ('', name)
+    except OSError:
+        return False
+
+
+def find_card():
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return None
+    for name in names:
+        if re.fullmatch(r'card\d+', name):
+            try:
+                with open(os.path.join(PROC, name, 'id')) as f:
+                    if f.read().strip() == CARD_ID:
+                        return int(name[4:])
+            except OSError:
+                pass
+    return None
+
+
+def playback(card):
+    """state of the speaker pcm and a key that changes with every stream start.
+
+    state is None when the card is gone."""
+    path = '%s/card%d/pcm%dp/sub0/status' % (PROC, card, SPK_PCM)
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None, None
+    fields = dict(re.findall(r'^(\w+)\s*:\s*(.*)$', text, re.M))
+    state = fields.get('state', 'closed')
+    return state, (fields.get('trigger_time'), fields.get('owner_pid'))
+
+
+class ProbeTap:
+    """cuts the first PROBE_BYTES out of every PROBE_EVERY bytes of a stream.
+
+    both sizes are whole frames, so a probe always starts on a frame however
+    the reads from the pipe are split."""
+
+    def __init__(self):
+        self.pos = 0
+        self.buf = bytearray()
+
+    def feed(self, data):
+        done = []
+        off = 0
+        while off < len(data):
+            at = self.pos % PROBE_EVERY
+            if at < PROBE_BYTES:
+                n = min(PROBE_BYTES - at, len(data) - off)
+                self.buf += data[off:off + n]
+                if at + n == PROBE_BYTES:
+                    done.append(bytes(self.buf))
+                    self.buf.clear()
+            else:
+                n = min(PROBE_EVERY - at, len(data) - off)
+            self.pos += n
+            off += n
+        return done
+
+
+def dead_channels(probe):
+    """channels of a 2 channel S32_LE probe where every word is a no-data word.
+
+    an amp that sends nothing gives 0x80008000 (or 0) in every word. real
+    sense data never does, also not on digital silence: there's noise and the
+    protection module's pilot tone."""
+    words = array.array('I')
+    words.frombytes(probe[:len(probe) // FRAME_BYTES * FRAME_BYTES])
+    if sys.byteorder == 'big':
+        words.byteswap()
+    if not words:
+        return [0, 1]
+    return [c for c in (0, 1) if set(words[c::2]) <= NO_DATA]
+
+
+def amixer(card, *args):
+    # hw:N and not -c N: lookups by name fail through the ucm remapped default ctl
+    return subprocess.run(('amixer', '-D', 'hw:%d' % card) + args, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+
+
+class Capture:
+    def __init__(self, name, dev, speakers):
+        self.name = name
+        self.dev = dev
+        self.speakers = speakers
+        self.probe_path = os.path.join(RUN_DIR, name + '.raw')
+        self.proc = None
+        self.reset()
+
+    def reset(self):
+        self.tap = ProbeTap()
+        self.status = 'closed'
+        self.bad = 0
+        self.good = 0
+        self.fault = None       # why this pair has no feedback, once the restart didn't help
+        self.restarted = False
+        self.last_nag = 0.0
+
+    def label(self, card):
+        return '%s pair (hw:%d,%d: %s)' % (self.name, card, self.dev, ', '.join(self.speakers))
+
+    def start(self, card):
+        self.tap = ProbeTap()
+        self.bad = 0
+        self.good = 0
+        self.status = 'starting'
+        self.last_data = time.monotonic()
+        self.proc = subprocess.Popen(
+            ('arecord', '-q', '-D', 'hw:%d,%d' % (card, self.dev), '-c', '2', '-r', str(RATE),
+             '-f', 'S32_LE', '-t', 'raw'),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+
+    def stop(self):
+        if self.proc is None:
+            return
+        # arecord can sit in a read that never returns once the speakers are
+        # down, so don't wait long for it to go quietly
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(1)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc.stdout.close()
+        self.proc = None
+        self.status = 'closed'
+        try:
+            os.unlink(self.probe_path)
+        except OSError:
+            pass
+
+    def write_probe(self, probe):
+        tmp = self.probe_path + '.new'
+        with open(tmp, 'wb') as f:
+            f.write(probe)
+        os.replace(tmp, self.probe_path)
+
+
+class Service:
+    def __init__(self, conf):
+        if conf['protected_digital'] > conf['safe_digital']:
+            self.controls, self.control_name = DIGITAL_CONTROLS, 'digital volume'
+            self.safe_pa, self.protected_pa = conf['safe_digital'], conf['protected_digital']
+        else:
+            self.controls, self.control_name = PA_CONTROLS, 'PA Volume'
+            self.safe_pa, self.protected_pa = conf['safe_pa'], conf['protected_pa']
+        self.good_probes = conf['good_probes']
+        # keep_level: a stream that follows a good one starts at the raised
+        # level instead of stepping up after a few seconds. the price is that
+        # a stream that comes up without sense data plays at that level until
+        # its first probe, about a second and a half.
+        self.keep_level = bool(conf['keep_level'])
+        self.unconfirmed_since = None
+        # with nothing to raise to, the gain is left alone except on a fault
+        self.manage_gain = self.protected_pa > self.safe_pa
+        self.gain = 'unmanaged'     # or safe, protected, unknown
+        self.gain_fault = None
+        self.last_gain_try = 0.0
+        self.card = None
+        self.caps = [Capture(*p) for p in PAIRS]
+        self.sel = selectors.DefaultSelector()
+        self.active = False
+        self.key = None             # the playback stream the captures belong to
+        self.pending = None         # a stream that's waiting out START_DELAY
+        self.running_since = None
+        self.stopped_since = None
+        self.blocked = None         # a stream the captures must not be opened for
+        self.detail = ''
+        self.last_state = None
+        self.waiting_logged = False
+
+    def write_state(self):
+        if not self.active:
+            state = 'blocked' if self.blocked else ('idle' if self.card is not None else 'no-card')
+        elif any(c.fault for c in self.caps):
+            state = 'fault'
+        elif all(c.status == 'ok' for c in self.caps):
+            state = 'ok'
+        else:
+            state = 'starting'
+        detail = self.detail if state in ('blocked', 'fault') else ''
+        if self.gain_fault:
+            state = 'fault'
+            detail = self.gain_fault
+        lines = ['state=' + state]
+        lines += ['%s=%s' % (c.name, c.status) for c in self.caps]
+        lines.append('gain=' + self.gain)
+        lines.append('detail=' + detail)
+        text = '\n'.join(lines)
+        if text == self.last_state:
+            return
+        self.last_state = text
+        path = os.path.join(RUN_DIR, 'state')
+        with open(path + '.new', 'w') as f:
+            f.write('%s\nsince=%d\n' % (text, time.time()))
+        os.replace(path + '.new', path)
+
+    def set_gain(self, level, why, prio=INFO):
+        """all four amps to safe or protected. on failure the gain is unknown and stays a fault."""
+        value = self.protected_pa if level == 'protected' else self.safe_pa
+        self.last_gain_try = time.monotonic()
+        errors = []
+        for name in self.controls:
+            try:
+                r = amixer(self.card, '-q', 'cset', 'name=' + name, str(value))
+                if r.returncode:
+                    errors.append("'%s': %s" % (name, r.stdout.strip()))
+            except (OSError, subprocess.SubprocessError) as e:
+                errors.append("'%s': %s" % (name, e))
+        if errors:
+            self.gain = 'unknown'
+            self.gain_fault = "can't set the amp gain to %d: %s" % (value, '; '.join(errors))
+            log(ERR, 'AMP GAIN NOT UNDER CONTROL: %s (wanted because: %s)' % (self.gain_fault, why))
+        else:
+            self.gain = level
+            log(prio, 'amp gain %s %s %d: %s'
+                % ('raised to' if level == 'protected' else 'set to safe', self.control_name, value, why))
+        self.write_state()
+        return not errors
+
+    def drop_gain(self, why, prio=WARN, fault=False, force=False):
+        """back to safe_pa, before anything else is done about whatever happened.
+
+        a gain this service didn't raise is only touched on a fault."""
+        for cap in self.caps:
+            cap.good = 0
+        self.unconfirmed_since = None
+        if self.card is None:
+            return
+        if force or self.gain in ('protected', 'unknown') or (fault and self.gain != 'safe'):
+            self.set_gain('safe', why, prio)
+
+    def maybe_raise(self):
+        if (self.manage_gain and self.gain == 'safe' and not self.gain_fault
+                and all(c.good >= self.good_probes and not c.fault for c in self.caps)
+                and self.still_playing(self.key)):
+            if not self.set_gain('protected', 'both pairs gave sense data for %d probes in a row'
+                                 % self.good_probes):
+                # some amps may have taken the higher value
+                self.set_gain('safe', 'raising it failed')
+
+    def still_playing(self, key):
+        return playback(self.card) == ('RUNNING', key)
+
+    def open_capture(self, cap, key):
+        # checked right before every open. playback can still stop between this
+        # and arecord opening the pcm, that window can't be closed from here
+        if not self.still_playing(key):
+            return False
+        cap.start(self.card)
+        self.sel.register(cap.proc.stdout, selectors.EVENT_READ, cap)
+        return True
+
+    def close_capture(self, cap):
+        if cap.proc is not None:
+            try:
+                self.sel.unregister(cap.proc.stdout)
+            except (KeyError, ValueError):
+                pass
+        cap.stop()
+
+    def block(self, key, why):
+        self.blocked = key
+        self.detail = why
+        log(ERR, 'not opening the v/i captures for this playback stream: ' + why)
+        self.write_state()
+
+    def start(self, key):
+        # the ucm speaker sequence already leaves the gain at the safe level,
+        # but that's somebody else's file. a fault from an earlier stream ends
+        # here if this works.
+        if self.keep_level and self.gain == 'protected' and not self.gain_fault:
+            # written again because the ucm sequence may have reset the control
+            if self.set_gain('protected', 'kept from the last stream until the first probes'):
+                self.unconfirmed_since = time.monotonic()
+        elif self.manage_gain or self.gain_fault:
+            self.gain_fault = None
+            self.drop_gain('new playback stream', INFO, force=True)
+        else:
+            self.gain = 'unmanaged'
+        # the amps' playback-side sense switch puts the sense port into the
+        # playback stream, on the bus ports the captures need. it's read when
+        # the playback stream is set up, so it can't be fixed for this stream.
+        for cap in self.caps:
+            for amp in cap.speakers:
+                r = amixer(self.card, 'cget', 'name=%s VISENSE Switch' % amp)
+                value = re.search(r': values=(\w+)', r.stdout)
+                if r.returncode or not value:
+                    return self.block(key, "can't read '%s VISENSE Switch': %s"
+                                      % (amp, r.stdout.strip()))
+                if value.group(1) != 'off':
+                    return self.block(key, "'%s VISENSE Switch' is on, the ucm profile has to "
+                                      'leave it off before playback starts' % amp)
+        for name in MIXERS:
+            r = amixer(self.card, '-q', 'cset', 'name=' + name, '1')
+            if r.returncode:
+                return self.block(key, "can't set '%s': %s" % (name, r.stdout.strip()))
+        for cap in self.caps:
+            cap.reset()
+            if not self.open_capture(cap, key):
+                self.stop('playback stopped while starting')
+                return
+        self.active = True
+        self.key = key
+        self.stopped_since = None
+        self.detail = ''
+        log(INFO, 'v/i feedback started (%s)' % ', '.join(
+            '%s hw:%d,%d' % (c.name, self.card, c.dev) for c in self.caps))
+        self.write_state()
+
+    def stop(self, why):
+        was_active = self.active
+        if not (self.keep_level and why == 'playback stopped' and self.gain == 'protected'
+                and not self.gain_fault and not any(c.fault for c in self.caps)):
+            self.drop_gain(why, INFO)
+        for cap in self.caps:
+            self.close_capture(cap)
+        self.active = False
+        self.key = None
+        if was_active:
+            log(INFO, 'v/i feedback stopped (%s)' % why)
+        self.write_state()
+
+    def pump(self, seconds):
+        end = time.monotonic() + seconds
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            for ev, _ in self.sel.select(left):
+                cap = ev.data
+                try:
+                    data = os.read(ev.fd, 1 << 16)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    self.sel.unregister(ev.fileobj)
+                    continue
+                cap.last_data = time.monotonic()
+                for probe in cap.tap.feed(data):
+                    cap.write_probe(probe)
+                    if simulated_loss(cap.name):
+                        self.judge(cap, [0, 1], ' (simulated with %s)' % SIMULATE)
+                    else:
+                        self.judge(cap, dead_channels(probe))
+
+    def judge(self, cap, dead, note=''):
+        if dead:
+            why = 'no data from ' + ' and '.join(cap.speakers[c] for c in dead) + note
+            # the gain goes on the first empty probe, the rest waits for a few
+            self.drop_gain('%s: %s' % (cap.label(self.card), why))
+            cap.bad += 1
+            if cap.bad == BAD_PROBES:
+                self.failed(cap, 'no-data', why)
+            return
+        cap.bad = 0
+        cap.good += 1
+        if all(c.good for c in self.caps):
+            self.unconfirmed_since = None
+        if cap.fault:
+            log(WARN, '%s: sense data is back' % cap.label(self.card))
+            cap.fault = None
+        cap.status = 'ok'
+        self.write_state()
+        self.maybe_raise()
+
+    def failed(self, cap, status, why):
+        label = cap.label(self.card)
+        self.drop_gain('%s: %s' % (label, why), fault=True)
+        if not cap.restarted:
+            cap.restarted = True
+            log(WARN, '%s: %s, restarting its capture once' % (label, why))
+            self.close_capture(cap)
+            if self.open_capture(cap, self.key):
+                self.write_state()
+                return
+            why = 'playback changed during the restart'
+        cap.status = status
+        cap.fault = why
+        cap.last_nag = time.monotonic()
+        self.detail = '%s: %s' % (cap.name, why)
+        log(ERR, 'SPEAKER PROTECTION HAS NO FEEDBACK: %s: %s. restarting the capture did not '
+                 'help and this service does nothing more about it. stop all sound for a few '
+                 'seconds and start it again, or reboot if that fails. do not play loud until '
+                 'this is gone' % (label, why))
+        self.write_state()
+
+    def check(self):
+        now = time.monotonic()
+        for cap in self.caps:
+            if cap.proc is not None and (cap.proc.poll() is not None
+                                         or now - cap.last_data > GAIN_STALL):
+                self.drop_gain('%s: capture %s' % (cap.label(self.card), 'exited'
+                               if cap.proc.poll() is not None else 'gives no bytes'))
+        if self.unconfirmed_since is not None and now - self.unconfirmed_since > UNCONFIRMED_MAX:
+            self.drop_gain('no sense data in the first seconds of the stream')
+        if self.gain == 'unknown' and now - self.last_gain_try >= 1:
+            self.drop_gain('retrying after a failed gain change')
+        for cap in self.caps:
+            if cap.fault:
+                if now - cap.last_nag >= NAG_EVERY:
+                    cap.last_nag = now
+                    log(ERR, 'SPEAKER PROTECTION STILL HAS NO FEEDBACK: %s: %s'
+                        % (cap.label(self.card), cap.fault))
+            elif cap.proc is None:
+                continue
+            elif cap.proc.poll() is not None:
+                self.failed(cap, 'exited', 'arecord exited with status %d' % cap.proc.returncode)
+            elif now - cap.last_data > STALL:
+                self.failed(cap, 'stalled', 'no bytes from the capture for %d s' % STALL)
+
+    def step(self):
+        if self.card is None:
+            self.card = find_card()
+            if self.card is None:
+                if not self.waiting_logged:
+                    log(INFO, 'waiting for sound card %s' % CARD_ID)
+                    self.waiting_logged = True
+                self.write_state()
+                time.sleep(2)
+                return
+            log(INFO, 'sound card %s is card %d' % (CARD_ID, self.card))
+            self.write_state()
+        state, key = playback(self.card)
+        if state is None:
+            self.stop('sound card went away')
+            self.card = None
+            self.waiting_logged = False
+            return
+        now = time.monotonic()
+
+        if self.active:
+            if state == 'RUNNING' and key == self.key:
+                self.stopped_since = None
+                self.pump(POLL)
+                self.check()
+            elif state == 'RUNNING':
+                self.stop('playback restarted')
+            else:
+                if self.stopped_since is None:
+                    self.stopped_since = now
+                # a closed pcm means the playback graph is gone, there's nothing to wait for
+                if state == 'closed' or now - self.stopped_since > STOP_GRACE:
+                    self.stop('playback stopped')
+                else:
+                    self.pump(POLL)
+            return
+
+        if state != 'RUNNING':
+            self.pending = None
+            if self.blocked:
+                self.blocked = None
+                self.write_state()
+        elif key != self.blocked:
+            if key != self.pending:
+                self.pending = key
+                self.running_since = now
+            if now - self.running_since >= START_DELAY:
+                self.pending = None
+                self.start(key)
+                return
+        time.sleep(POLL)
+
+
+def safe_gain():
+    """what's left to do after the service has gone, however it went"""
+    svc = Service(read_conf())
+    svc.write_state = lambda: None
+    svc.card = find_card()
+    if not svc.manage_gain or svc.card is None:
+        return 0
+    return 0 if svc.set_gain('safe', 'the service has stopped') else 1
+
+
+def main():
+    if sys.argv[1:] == ['--safe-gain']:
+        sys.exit(safe_gain())
+    if sys.argv[1:]:
+        sys.exit('usage: quartz-vi-feedback [--safe-gain]')
+    os.makedirs(RUN_DIR, exist_ok=True)
+
+    def on_signal(signum, frame):
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    svc = Service(read_conf())
+    if svc.manage_gain:
+        log(INFO, 'amp gain: %s %d while both pairs give sense data, %d otherwise'
+            % (svc.control_name, svc.protected_pa, svc.safe_pa))
+    try:
+        while True:
+            svc.step()
+    finally:
+        svc.stop('service stopping')
+
+
+if __name__ == '__main__':
+    main()

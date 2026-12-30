@@ -1,0 +1,6 @@
+packaging/repo/
+packaging/work/
+packaging/work-native/
+packaging/aarch64-rpms/
+packaging/aarch64-rpms-old/
+__pycache__/

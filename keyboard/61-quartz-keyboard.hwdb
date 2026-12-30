@@ -1,0 +1,13 @@
+# hp googlebook (quartz) built-in keyboard, driven by cros_ec_keyb.
+#
+# the key where caps lock normally sits is matrix (row 6, col 15). the stock
+# keymap makes it KEY_CONTEXTUAL_INSERT (the googlebook os insert/emoji key),
+# which nothing on a linux desktop handles, and only fn+key gives caps lock.
+# make the plain key caps lock.
+#
+# scancode = (row << 5) | col, because the driver's row_shift is
+# get_count_order(18 columns) = 5. (6 << 5) | 15 = 0xcf.
+#
+# goes in /etc/udev/hwdb.d/, then: systemd-hwdb update && udevadm trigger -s input
+evdev:name:cros_ec:*
+ KEYBOARD_KEY_cf=capslock

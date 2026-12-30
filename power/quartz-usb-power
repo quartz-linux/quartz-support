@@ -1,0 +1,19 @@
+#!/bin/sh
+# let the two internal usb controllers (camera on a200000, fingerprint reader on
+# a400000) runtime suspend when nothing on them is in use. the kernel leaves
+# them on by default.
+#
+# the two usb-c port controllers (a600000, a800000) are left alone on purpose:
+# once suspended, the left port often didn't wake when something was plugged
+# in, and it took several replugs to get a disk enclosure to show up.
+#
+# this must not happen early in boot either: a controller that suspends before
+# it has seen its device never enumerates it. so the timer runs this a while
+# after boot.
+for c in a200000.usb a400000.usb; do
+	for d in /sys/bus/platform/drivers/dwc3-qcom/$c/power/control \
+		 /sys/bus/platform/drivers/dwc3-qcom/$c/xhci-hcd.*/power/control; do
+		[ -f "$d" ] && echo auto > "$d"
+	done
+done
+exit 0

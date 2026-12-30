@@ -1,0 +1,12 @@
+# lets fprintd use the fingerprint mcu node. it gets its own type so the
+# allowance covers this one device, not every unlabelled node in /dev.
+module quartz-fprint 1.0;
+
+require {
+	type fprintd_t;
+	attribute device_node;
+	class chr_file { open read write ioctl getattr };
+}
+
+type cros_fp_device_t, device_node;
+allow fprintd_t cros_fp_device_t:chr_file { open read write ioctl getattr };

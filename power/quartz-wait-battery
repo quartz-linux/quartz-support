@@ -1,0 +1,15 @@
+#!/bin/sh
+# upower reads a battery's design figures once, when it starts. here they come
+# from the adsp, which finishes booting at about the same moment upower starts.
+# when upower wins that race it reads nothing and the desktop shows 0% battery
+# health until upower is restarted. so hold upower back until the figures are
+# there, for at most 20 seconds.
+f=/sys/class/power_supply/qcom-battmgr-bat/charge_full_design
+i=0
+while [ $i -lt 100 ]; do
+	v=$(cat $f 2>/dev/null)
+	[ -n "$v" ] && [ "$v" != 0 ] && exit 0
+	sleep 0.2
+	i=$((i + 1))
+done
+exit 0

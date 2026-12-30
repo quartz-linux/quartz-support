@@ -1,0 +1,8 @@
+[quartz]
+name=Quartz (HP Googlebook) hardware support
+baseurl=@REPO_URL@/fedora-$releasever/$basearch/
+enabled=1
+# packages here replace fedora's kernel and libfprint, so this repo has to win
+priority=90
+gpgcheck=@GPGCHECK@
+@GPGKEY_LINE@

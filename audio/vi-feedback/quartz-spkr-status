@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+# shows what the speakers' voltage/current sense looks like right now, from
+# the probes quartz-vi-feedback writes once a second.
+#
+#   quartz-spkr-status [--estimate-ohms] [INTERVAL]
+#
+# with INTERVAL (seconds) it repeats until interrupted. everything is in raw
+# sense counts: the probes are S32_LE, 2 channels, each word V in bits 31..16
+# and I in bits 15..0, both signed.
+#
+# V rms and I rms are taken about the mean, the sense words carry an offset of
+# a hundred counts or so. V/I is the slope of V over I (<V*I>/<I*I>), which is
+# what the reference project's spkr-temp uses for R. corr is how well V and I
+# line up. on quiet material both are mostly noise and the ratio means nothing,
+# those rows are marked.
+import math
+import os
+import struct
+import sys
+import time
+
+RUN_DIR = os.environ.get('QUARTZ_VI_RUN', '/run/quartz-vi-feedback')
+PAIRS = (
+    ('left', ('WooferLeft', 'TweeterLeft')),
+    ('right', ('WooferRight', 'TweeterRight')),
+)
+NO_DATA = (0x80008000, 0)
+STALE = 3       # seconds. the service writes a probe every second while it captures
+MIN_CORR = 0.95
+MIN_V_RMS = 700     # about the 0.3 V floor spkr-temp uses, on its 13.64 V full scale
+
+# ohm per unit of V/I count ratio. an estimate, not a measurement on this
+# laptop: it's vsen_2_v / isen_2_a from the stock tuning's per-speaker thermal
+# v/i config (0x08001535 in work/alt/blobs/quartz_sp_params.json). the reason
+# to think that's the right scale is the vivobook, where the same quotient
+# (6.16 and 6.17) is within a few percent of what x1e-speakers measured there
+# (7.44 and 8.20 ohm at ratios of 1.231 and 1.283, so 6.04 and 6.39). with
+# music it's impedance at whatever is playing, not the coil's dc resistance.
+OHM_PER_RATIO = {
+    'WooferLeft': 22.0005 / 3.6035,
+    'TweeterLeft': 22.0039 / 3.6055,
+    'WooferRight': 21.9238 / 3.5645,
+    'TweeterRight': 21.8545 / 3.5464,
+}
+
+
+def read_state():
+    try:
+        with open(os.path.join(RUN_DIR, 'state')) as f:
+            return dict(line.rstrip('\n').split('=', 1) for line in f if '=' in line)
+    except OSError:
+        return {}
+
+
+def channel_stats(words):
+    """V rms, I rms, V/I slope and correlation of one speaker's sense words, or None for no data"""
+    if not words or all(w in NO_DATA for w in words):
+        return None
+    v = [((w >> 16) ^ 0x8000) - 0x8000 for w in words]
+    i = [((w & 0xffff) ^ 0x8000) - 0x8000 for w in words]
+    n = len(words)
+    mv, mi = sum(v) / n, sum(i) / n
+    v = [x - mv for x in v]
+    i = [x - mi for x in i]
+    vv = sum(x * x for x in v)
+    ii = sum(x * x for x in i)
+    vi = sum(a * b for a, b in zip(v, i))
+    ratio = vi / ii if ii else None
+    corr = vi / math.sqrt(vv * ii) if vv and ii else 0.0
+    return math.sqrt(vv / n), math.sqrt(ii / n), ratio, corr
+
+
+def read_probe(path):
+    """per channel stats of a probe file. None if there's no fresh probe."""
+    try:
+        age = time.time() - os.stat(path).st_mtime
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return None
+    n = len(data) // 8
+    if age > STALE or not n:
+        return None
+    words = struct.unpack('<%dI' % (2 * n), data[:n * 8])
+    return [channel_stats(words[c::2]) for c in (0, 1)]
+
+
+def report(ohms):
+    state = read_state()
+    print('service: %s%s%s' % (state.get('state', 'not running (no state file)'),
+                               ', amp gain ' + state['gain'] if state.get('gain') else '',
+                               ': ' + state['detail'] if state.get('detail') else ''))
+    head = '%-13s %-8s %9s %9s %8s %6s' % ('speaker', 'data', 'V rms', 'I rms', 'V/I', 'corr')
+    print(head + ('  est. ohm' if ohms else ''))
+    for pair, speakers in PAIRS:
+        stats = read_probe(os.path.join(RUN_DIR, pair + '.raw'))
+        for c, name in enumerate(speakers):
+            if stats is None:
+                print('%-13s %-8s' % (name, 'idle'))
+            elif stats[c] is None:
+                print('%-13s %-8s' % (name, 'NO DATA'))
+            else:
+                vrms, irms, ratio, corr = stats[c]
+                good = ratio is not None and corr >= MIN_CORR and vrms >= MIN_V_RMS
+                line = '%-13s %-8s %9.1f %9.1f %8s %6.2f' % (
+                    name, 'ok', vrms, irms, '-' if ratio is None else '%.3f' % ratio, corr)
+                if ohms:
+                    line += '  %8s' % ('%.2f' % (ratio * OHM_PER_RATIO[name]) if good else '-')
+                if not good:
+                    line += '  (too quiet or too noisy for the ratio to mean much)'
+                print(line)
+
+
+def main():
+    args = sys.argv[1:]
+    ohms = '--estimate-ohms' in args
+    args = [a for a in args if a != '--estimate-ohms']
+    if len(args) > 1 or (args and args[0].startswith('-')):
+        sys.exit('usage: quartz-spkr-status [--estimate-ohms] [INTERVAL]')
+    interval = float(args[0]) if args else None
+    try:
+        while True:
+            report(ohms)
+            if interval is None:
+                break
+            time.sleep(interval)
+            print()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,19 @@
+[Unit]
+Description=Speaker voltage/current sense feedback for DSP speaker protection
+After=sound.target
+# every start while music plays opens the v/i pcms again, so a crash loop
+# shouldn't go on forever
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/libexec/quartz-vi-feedback
+# runs however the service ended, also after a crash or a kill -9, and puts
+# the amp gain back to the safe level if the service was allowed to raise it
+ExecStopPost=/usr/libexec/quartz-vi-feedback --safe-gain
+RuntimeDirectory=quartz-vi-feedback
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

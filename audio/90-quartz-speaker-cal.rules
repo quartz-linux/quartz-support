@@ -1,0 +1,3 @@
+# the control only exists once the sound card has probed, so hang the
+# calibration load off the card showing up
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="X1E80100GoogleQ", TAG+="systemd", ENV{SYSTEMD_WANTS}+="quartz-speaker-cal.service"

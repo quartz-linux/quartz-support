@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover speaker sense feedback by power-cycling the speaker path
+After=pipewire-pulse.service wireplumber.service
+
+[Service]
+ExecStart=/usr/libexec/quartz-vi-recover
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

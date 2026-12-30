@@ -1,0 +1,104 @@
+crfpmoc: report real enrol progress
+
+the driver reported every accepted image as a retry and never advanced
+the stage, so frontends showed a failure per touch until the very end.
+use the percentage and result code from the mcu enrol event instead.
+
+--- a/libfprint/drivers/crfpmoc/crfpmoc.h	2026-12-30 05:56:54.402837268 +1030
++++ b/libfprint/drivers/crfpmoc/crfpmoc.h	2026-12-30 05:56:54.403443526 +1030
+@@ -38,7 +38,8 @@
+ 
+ #define CRFPMOC_DRIVER_FULLNAME "ChromeOS Fingerprint Match-on-Chip"
+ 
+-#define CRFPMOC_NR_ENROLL_STAGES 5
++/* about how many accepted images the mcu wants: it adds roughly 1/13 a time */
++#define CRFPMOC_NR_ENROLL_STAGES 13
+ 
+ /* Resend last response (not supported on LPC). */
+ #define CRFPMOC_EC_CMD_RESEND_RESPONSE 0x00DB
+--- a/libfprint/drivers/crfpmoc/crfpmoc.c	2026-12-30 05:56:54.402812972 +1030
++++ b/libfprint/drivers/crfpmoc/crfpmoc.c	2026-12-30 05:56:54.403417997 +1030
+@@ -46,6 +46,10 @@
+   guint8   context[CRFPMOC_FP_CONTEXT_USERID_BYTES];
+ 
+   int      emul_fd;
++
++  /* from the mcu's last enroll event: 0 to 100, and an ERR_ENROLL code */
++  guint    enroll_percent;
++  guint    enroll_errcode;
+ };
+ 
+ G_DEFINE_TYPE (FpiDeviceCrfpMoc, fpi_device_crfpmoc, FP_TYPE_DEVICE)
+@@ -458,6 +462,17 @@
+       return G_SOURCE_REMOVE;
+     }
+ 
++  /* the event is the only place the mcu says how the last image went, and the
++   * mode read that follows can't tell a good image from a rejected one */
++  if ((buffer.event_type & CRFPMOC_EC_MKBP_EVENT_TYPE_MASK) == CRFPMOC_EC_MKBP_EVENT_FINGERPRINT &&
++      (buffer.data.fp_events & CRFPMOC_EC_MKBP_FP_ENROLL))
++    {
++      FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
++
++      self->enroll_percent = CRFPMOC_EC_MKBP_FP_ENROLL_PROGRESS (buffer.data.fp_events);
++      self->enroll_errcode = CRFPMOC_EC_MKBP_FP_ERRCODE (buffer.data.fp_events);
++    }
++
+   if (g_log_writer_default_would_drop (G_LOG_LEVEL_DEBUG, G_LOG_DOMAIN))
+     {
+       /* Make sure we do not run in the callback context */
+@@ -628,6 +643,43 @@
+                                         crfpmoc_eventmask_cb, ssm);
+ }
+ 
++/* The session wants another image. Tell the frontend whether the last one
++ * counted, going by the mcu's own percentage, and why not if it didn't.
++ */
++static void
++crfpmoc_report_enroll_image (FpDevice *device, EnrollData *enroll_data)
++{
++  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
++  GError *retry = NULL;
++  gint stage;
++
++  switch (self->enroll_errcode)
++    {
++    case CRFPMOC_EC_MKBP_FP_ERR_ENROLL_OK:
++      break;
++
++    case CRFPMOC_EC_MKBP_FP_ERR_ENROLL_IMMOBILE:
++      retry = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                        "Move your finger a little between touches");
++      break;
++
++    case CRFPMOC_EC_MKBP_FP_ERR_ENROLL_LOW_COVERAGE:
++      retry = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
++      break;
++
++    default:
++      retry = fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL);
++      break;
++    }
++
++  /* the last stage is reported by the commit, once the template is stored */
++  stage = MIN (self->enroll_percent * CRFPMOC_NR_ENROLL_STAGES / 100,
++               CRFPMOC_NR_ENROLL_STAGES - 1);
++  enroll_data->stage = MAX (enroll_data->stage, stage);
++
++  fpi_device_enroll_progress (device, enroll_data->stage, NULL, retry);
++}
++
+ /* Set the device to the specified mode, see above for list of modes.
+  */
+ static void
+@@ -659,9 +711,7 @@
+           fpi_device_report_finger_status_changes (device,
+                                                    FP_FINGER_STATUS_PRESENT,
+                                                    FP_FINGER_STATUS_NONE);
+-          fpi_device_enroll_progress (device, enroll_data->stage, NULL,
+-                                      fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+-                                                                "FP mode: (0x%x)", mode));
++          crfpmoc_report_enroll_image (device, enroll_data);
+           fpi_ssm_jump_to_state (ssm, ENROLL_SENSOR_ENROLL_SUBMIT);
+         }
+     }

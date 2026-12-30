@@ -1,0 +1,8 @@
+[Unit]
+Description=Let unused USB controllers power down, once boot has settled
+
+[Timer]
+OnBootSec=45s
+
+[Install]
+WantedBy=timers.target
